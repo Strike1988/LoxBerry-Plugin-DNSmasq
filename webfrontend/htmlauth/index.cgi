@@ -21,7 +21,8 @@ my $action     = $q->url_param('action') // '';
 my $helper     = "$lbhomedir/sbin/plugins/dnsmasq/dnsmasq-root";
 my $leasefile  = "/var/lib/dnsmasq-loxberry/dnsmasq.leases";
 my $statusfile = "/var/lib/dnsmasq-loxberry/status.json";
-my $json       = JSON::PP->new->canonical;
+my $json       = JSON::PP->new->utf8->canonical;
+my $confdir    = "/etc/dnsmasq.d";
 
 # Language strings (needed for the log messages, too)
 %L = LoxBerry::System::readlanguage("language.ini");
@@ -117,13 +118,16 @@ sub run_helper {
 	return $report;
 }
 
+# The language texts are UTF-8 bytes, the report contains characters.
+sub bytes_of { my $s = shift // ''; utf8::encode($s) if utf8::is_utf8($s); return $s; }
+
 sub log_report {
 	my ($log, $report) = @_;
 	for my $e (@{ $report->{errors} || [] }) {
-		$log->ERR($L{'LOG.CONFIG_ERROR'} . " " . ($e->{field} // '') . ": " . ($e->{reason} // '') . (defined $e->{value} ? " (" . $e->{value} . ")" : ''));
+		$log->ERR($L{'LOG.CONFIG_ERROR'} . " " . bytes_of($e->{field}) . ": " . bytes_of($e->{reason}) . (defined $e->{value} ? " (" . bytes_of($e->{value}) . ")" : ''));
 	}
 	for my $r (@{ $report->{rejected} || [] }) {
-		$log->WARN($L{'LOG.LINE_REJECTED'} . " " . $r->{line} . ": " . ($r->{text} // ''));
+		$log->WARN($L{'LOG.LINE_REJECTED'} . " " . $r->{line} . ": " . bytes_of($r->{text}));
 	}
 	$log->OK($L{'LOG.APPLY_OK'}) if $report->{ok};
 }
@@ -138,26 +142,32 @@ sub service_autostart {
 	return $state;
 }
 
-sub handle_action {
-	my $cfg = DNSmasqPlugin::load($lbpconfigdir);
+sub config_error {
+	my ($reason, $file) = @_;
+	return { ok => 0, errors => [{ field => $file, reason => $reason }] };
+}
 
+sub handle_action {
 	if ($action eq 'status') {
 		return {
 			active => service_active() ? JSON::PP::true : JSON::PP::false,
-			enabled => $cfg->{MAIN}{enabled} ? JSON::PP::true : JSON::PP::false,
+			enabled => DNSmasqPlugin::settings($lbpconfigdir)->{ENABLED} ? JSON::PP::true : JSON::PP::false,
 			autostart => service_autostart(),
-			plugin_config => -f '/etc/dnsmasq.d/loxberry-dnsmasq.conf' ? JSON::PP::true : JSON::PP::false,
-			legacy_config => -l '/etc/dnsmasq.d/dnsmasq_plugin.conf' ? JSON::PP::true : JSON::PP::false,
-			weather4lox => -f '/etc/dnsmasq.d/weather4lox.conf' ? JSON::PP::true : JSON::PP::false,
+			plugin_config => -f "$confdir/loxberry-dnsmasq.conf" ? JSON::PP::true : JSON::PP::false,
+			legacy_config => -l "$confdir/dnsmasq_plugin.conf" ? JSON::PP::true : JSON::PP::false,
+			weather4lox => -f "$confdir/weather4lox.conf" ? JSON::PP::true : JSON::PP::false,
 			last_apply => last_apply(),
 		};
 	}
 
 	if ($action eq 'load') {
-		my $migrated = (defined $cfg->{MAIN}{migrated_from} && !-e "$lbpconfigdir/.migration_shown") ? 1 : 0;
-		if ($migrated) { if (open(my $fh, '>', "$lbpconfigdir/.migration_shown")) { close $fh; } }
+		my $others = DNSmasqPlugin::foreign_files($confdir);
+		my ($cfg, $reason, $file) = DNSmasqPlugin::load($lbpconfigdir);
+		return { report => config_error($reason, $file), others => $others } unless $cfg;
+		my $migrated = DNSmasqPlugin::settings($lbpconfigdir)->{MIGRATED};
+		DNSmasqPlugin::clear_migrated($lbpconfigdir) if $migrated;
 		my $report = run_helper('check', undef);
-		return { config => $cfg, report => $report, migrated => $migrated ? JSON::PP::true : JSON::PP::false };
+		return { config => $cfg, report => $report, others => $others, migrated => $migrated ? JSON::PP::true : JSON::PP::false };
 	}
 
 	if ($action eq 'leases') {
@@ -175,7 +185,7 @@ sub handle_action {
 			close $fh;
 		}
 		return { leases => \@leases, available => $available ? JSON::PP::true : JSON::PP::false,
-		         sort_by_ip => $cfg->{MAIN}{sort_by_ip} ? JSON::PP::true : JSON::PP::false };
+		         sort_by_ip => DNSmasqPlugin::settings($lbpconfigdir)->{SORT_BY_IP} ? JSON::PP::true : JSON::PP::false };
 	}
 
 	if ($action =~ /\A(?:save|reset|restart|stop)\z/) {
@@ -184,29 +194,38 @@ sub handle_action {
 			unless ($ENV{REQUEST_METHOD} // '') eq 'POST' && ($ENV{HTTP_X_REQUESTED_WITH} // '') eq 'XMLHttpRequest';
 		return { report => run_helper($action, undef) } if $action eq 'restart' || $action eq 'stop';
 
-		my $new = DNSmasqPlugin::defaults();
+		my ($cfg, $reason, $file) = DNSmasqPlugin::load($lbpconfigdir);
+		# Reset also repairs a configuration that cannot be read (e.g. a symlink)
+		return { report => config_error($reason, $file) } unless $cfg || $action eq 'reset';
+		my $new;
 		if ($action eq 'save') {
-			my $body = $q->param('POSTDATA');
-			my $req = eval { $json->decode($body // '') };
+			my $req = eval { $json->decode($q->param('POSTDATA') // '') };
 			return { report => { ok => 0, errors => [{ field => 'request', reason => 'invalid_json' }] } }
 				unless ref $req eq 'HASH' && ref $req->{config} eq 'HASH';
-			$new = DNSmasqPlugin::merge_defaults($req->{config}, $new);
+			$new = DNSmasqPlugin::merge_defaults($req->{config}, $cfg);
+			my $errors = DNSmasqPlugin::check_form($new);
+			# nothing is written, the input stays in the form
+			return { report => { ok => 0, errors => $errors } } if @$errors;
 		}
-		delete $new->{MAIN}{migrated_from} unless defined $cfg->{MAIN}{migrated_from};
 		my $log = LoxBerry::Log->new(name => 'DNSmasq', addtime => 1, append => 1);
 		$log->LOGSTART($L{'LOG.SAVE_START'});
-		unless (DNSmasqPlugin::save($lbpconfigdir, $new)) {
-			$log->ERR($L{'LOG.SAVE_FAILED'});
+		my ($failed, $failed_file) = $action eq 'save'
+			? DNSmasqPlugin::save($lbpconfigdir, $new)
+			: DNSmasqPlugin::reset_config($lbpconfigdir);
+		if ($failed) {
+			$log->ERR($L{'LOG.SAVE_FAILED'} . " (" . $failed_file . ": " . $failed . ")");
 			$log->LOGEND();
-			return { report => { ok => 0, errors => [{ field => 'config', reason => 'save_failed' }] } };
+			return { report => config_error($failed, $failed_file) };
 		}
 		$log->INF($L{'LOG.SAVED'});
-		my $enabled = $new->{MAIN}{enabled} ? 1 : 0;
+		($cfg, $reason, $file) = DNSmasqPlugin::load($lbpconfigdir);
+		return { report => config_error($reason, $file) } unless $cfg;
+		my $enabled = $cfg->{MAIN}{enabled} ? 1 : 0;
 		$log->INF($enabled ? $L{'LOG.APPLYING'} : $L{'LOG.DEACTIVATING'});
 		my $report = run_helper($enabled ? 'apply' : 'deactivate', $log);
 		log_report($log, $report);
 		$log->LOGEND();
-		return { report => $report, config => $new };
+		return { report => $report, config => $cfg };
 	}
 
 	sub last_apply {

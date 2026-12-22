@@ -60,7 +60,7 @@
       ul.appendChild(el("li", {}, t));
     });
     rejected.forEach(function (x) {
-      var t = tr("REJECTED_LINE") + " " + x.line + ": " + x.text + " (" + tr("ERR_" + x.reason, x.reason) + ")";
+      var t = tr("REJECTED_LINE") + " " + (x.file ? x.file + ":" : "") + x.line + ": " + x.text + " (" + tr("ERR_" + x.reason, x.reason) + ")";
       ul.appendChild(el("li", {}, t));
     });
     msgs.forEach(function (m) {
@@ -155,6 +155,19 @@
   }
   function toggleDhcp() { $("dm_dhcp_fields").hidden = !$("f_dhcp_enabled").checked; }
 
+  /* ---- Files of other plugins in /etc/dnsmasq.d (read only) ---- */
+  function showOthers(files) {
+    var box = $("dm_others_list");
+    box.innerHTML = "";
+    $("dm_others").hidden = !(files && files.length);
+    (files || []).forEach(function (f) {
+      var d = el("details");
+      d.appendChild(el("summary", {}, f.name));
+      d.appendChild(el("pre", {}, f.readable ? f.text + (f.truncated ? "\n..." : "") : tr("OTHER_UNREADABLE")));
+      box.appendChild(d);
+    });
+  }
+
   /* ---- Status ---- */
   var statusRequest = 0;
   function refreshStatus() {
@@ -187,7 +200,8 @@
   }
 
   function updateButtons() {
-    $("dm_save").disabled = $("dm_reset").disabled = busy || !cfg;
+    $("dm_save").disabled = busy || !cfg;
+    $("dm_reset").disabled = busy;
     $("dm_stop").disabled = busy || !status || !status.active || status.weather4lox;
     $("dm_restart").disabled = busy || !status || status.legacy_config;
     if (status) { $("dm_restart").textContent = tr(status.active ? "BTN_RESTART" : "BTN_START"); }
@@ -197,9 +211,10 @@
     updateButtons();
     return call(action, body).then(function (r) {
       if (!r.report) { throw new Error("unexpected_response"); }
+      // the answer shows what is in the files now
       if (r.config) {
         cfg = r.config;
-        if (action === "reset") { toForm(cfg); }
+        toForm(cfg);
       }
       showReport(r.report, okText, errorText);
     })
@@ -238,10 +253,19 @@
     }
     if (window.DM_FORM !== "main") { return; }
     call("load").then(function (d) {
+      showOthers(d.others);
+      if (!d.config) {
+        showReport(d.report);
+        return;
+      }
       cfg = d.config;
       toForm(cfg);
-      if (d.report && ((d.report.rejected || []).length || (d.report.errors || []).length || hasNotice(d.report))) { showReport(d.report, tr("REPORT_LAST")); }
-      else if (d.migrated) { showReport({ messages: [] }, tr("MSG_MIGRATED")); }
+      // one box: the takeover notice must not hide errors or notices, and vice versa
+      var r = d.report || {};
+      if (d.migrated || (r.rejected || []).length || (r.errors || []).length || hasNotice(r)) {
+        var title = d.migrated ? tr("MSG_MIGRATED") : "";
+        showReport(r, title || tr("REPORT_LAST"), title);
+      }
     }).catch(function (e) {
       var box = $("dm_report");
       box.className = "dm-report err";

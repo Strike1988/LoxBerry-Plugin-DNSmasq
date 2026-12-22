@@ -18,7 +18,7 @@ sub read_file { my ($p) = @_; open(my $fh, '<', $p) or die "Cannot read $p: $!";
 ok(defined &main::build, 'helper loads without running');
 
 # --- Whitelist (free-text options) -------------------------------------------------
-my ($ok, $rej) = main::filter_extra(<<'CFG');
+my ($ok, $rej) = main::check_conf(<<'CFG');
 no-hosts 
 bogus-priv
 # comment
@@ -37,76 +37,250 @@ for my $bad ('dhcp-script=/opt/loxberry/x.sh', 'dhcp-luascript=/x.lua', 'conf-fi
              'read-ethers', 'dhcp-script = /x', 'dhcp-script', 'no-hosts=1', 'domain=',
              'server=1.1.1.1;id', 'server=$(id)', 'server=`id`', 'address=/a/b\\c', 'server="x"',
              "dhcp-script\t=\t/x") {
-    my ($o, $r) = main::filter_extra("$bad\n");
+    my ($o, $r) = main::check_conf("$bad\n");
     is_deeply($o, [], "rejected: $bad");
     is(scalar @$r, 1, "reported: $bad");
 }
 # dnsmasq splits lines longer than 1024 bytes: the tail would become an option of its own
 {
     my $head = 'txt-record=a,';
-    my ($o, $r) = main::filter_extra($head . ('x' x (1024 - length $head)) . "dhcp-script=/tmp/evil\n");
+    my ($o, $r) = main::check_conf($head . ('x' x (1024 - length $head)) . "dhcp-script=/tmp/evil\n");
     is_deeply($o, [], 'long line: not accepted');
     is($r->[0]{reason}, 'line_too_long', 'long line: reported');
-    ($o) = main::filter_extra($head . ('x' x (1000 - length $head)) . "\n");
+    ($o) = main::check_conf($head . ('x' x (1000 - length $head)) . "\n");
     is(scalar @$o, 1, 'line of 1000 bytes: accepted');
 }
-($ok, $rej) = main::filter_extra("no-hosts\ndhcp-script=/x\nbogus-priv\n");
+($ok, $rej) = main::check_conf("no-hosts\ndhcp-script=/x\nbogus-priv\n");
 is_deeply($ok, ['no-hosts', 'bogus-priv'], 'mixed: only the bad line is dropped');
 is($rej->[0]{line}, 2, 'mixed: line number reported');
 is($rej->[0]{option}, 'dhcp-script', 'mixed: option name reported');
 
-# --- Structured configuration -> dnsmasq lines ------------------------------------
-{ package main; require "$root/bin/lib/DNSmasqPlugin.pm" if 0; }
+# --- Values of allowed options ---------------------------------------------------------
 unshift @INC, "$root/bin/lib";
 require DNSmasqPlugin;
-my $cfg = DNSmasqPlugin::defaults();
-$cfg->{DNS}{domain} = 'home.lan';
-$cfg->{DNS}{upstream} = ['1.1.1.1', '192.168.1.1'];
-$cfg->{DHCP} = { %{ $cfg->{DHCP} }, enabled => JSON::PP::true, range_start => '192.168.1.100', range_end => '192.168.1.200',
-    lease_time => '12h', router => '192.168.1.1', dns_servers => ['192.168.1.2'],
-    static => [{ mac => 'aa:bb:cc:dd:ee:ff', ip => '192.168.1.50', name => 'printer', lease_time => '' }] };
-$cfg->{HOSTS} = [{ ip => '192.168.1.10', names => 'nas nas.home.lan' }];
-$cfg->{EXTRA} = "cache-size=300\ndhcp-script=/tmp/evil\n";
-my $b = main::build($cfg);
-is_deeply($b->{errors}, [], 'build: valid configuration has no errors');
+for my $line (split ' ', <<'LINES') {
+    domain=home.lan domain=home.lan,192.168.1.0/24,local server=1.1.1.1 server=1.1.1.1#53 server=/home.lan/192.168.1.1
+    server=/home.lan/ server=192.168.1.1@eth0 local=/home.lan/ address=/a.example/192.168.1.5 address=/#/ address=/ads.example/
+    rev-server=192.168.1.0/24,192.168.1.1 interface=eth0 interface=tun* listen-address=127.0.0.1,::1 cache-size=300
+    dhcp-range=192.168.1.100,192.168.1.200,12h dhcp-range=set:guest,192.168.2.10,192.168.2.20,255.255.255.0,1d
+    dhcp-range=net:x,192.168.3.10,192.168.3.20 dhcp-option=net:x,3,192.168.3.1
+    dhcp-range=192.168.1.0,static dhcp-range=::,constructor:eth0,ra-names
+    dhcp-option=option:router,192.168.1.1 dhcp-option=3 dhcp-option=tag:guest,6,192.168.2.1,192.168.2.2
+    dhcp-host=aa:bb:cc:dd:ee:ff,192.168.1.50,printer,infinite dhcp-host=id:01:02,set:x,host_1 dhcp-host=aa:bb:cc:*:*:*,ignore
+    alias=1.2.3.0,6.7.8.0,255.255.255.0 bogus-nxdomain=64.94.110.11 cname=www.home.lan,nas.home.lan
+LINES
+    my ($o, $r, $e) = main::check_conf("$line\n");
+    is_deeply([ $o, $r, $e ], [ [$line], [], [] ], "accepted: $line");
+}
+for my $case (
+    ['domain=bad_domain;id', undef], ['domain=bad_domain', 'invalid_hostname'], ['server=999.1.1.1', 'invalid_ip'],
+    ['server=/x/abc', 'invalid_ip'], ['address=1.2.3.4', 'invalid_value'], ['cache-size=1x', 'invalid_number'],
+    ['interface=eth0 eth1', 'invalid_interface'], ['dhcp-range=999.1.1.1,192.168.1.2,12h', 'invalid_ip'],
+    ['dhcp-range=192.168.1.1,192.168.1.2,soon', 'invalid_time'], ['dhcp-option=option:router,1.1.1', 'invalid_ip'],
+    ['dhcp-option=router', 'invalid_value'], ['dhcp-host=aa:bb:cc:dd:ee:gg,192.168.1.5', 'invalid_mac'],
+    ['dhcp-host=aa:bb:cc:dd:ee:ff,192.168.1.999', 'invalid_ip'], ['listen-address=abc', 'invalid_ip'],
+) {
+    my ($line, $reason) = @$case;
+    my ($o, $r, $e) = main::check_conf("$line\n");
+    is_deeply($o, [], "not accepted: $line");
+    is($e->[0]{reason}, $reason, "error $reason: $line") if $reason;
+    is($e->[0]{field}, 'dnsmasq.conf:1', "line number: $line") if $reason;
+}
+
+# --- Attempts to get past the whitelist ---------------------------------------------
+my @bypass = (
+    ' dhcp-script=/x', "\tdhcp-script\t=\t/x", "\x{0b}dhcp-script=/x", 'DHCP-SCRIPT=/x', '--dhcp-script=/x', 'dhcp-script=/x # no-hosts',
+    'no-hosts dhcp-script=/x', 'no-hosts,dhcp-script=/x', 'server=1.1.1.1 dhcp-script=/x', 'txt-record=a,"b" ',
+    'txt-record=a,b\\', "no-hosts\x00dhcp-script=/x", "no-hosts\rdhcp-script=/x", "no-hosts\x0cdhcp-script=/x",
+    "no-hosts\x{1b}[2J", "conf-file\xc2\xa0=/x", "\xef\xbb\xbfdhcp-script=/x", "server=1.1.1.1\xe2\x80\xa8dhcp-script=/x",
+    "dhcp-scr\xc4\xb1pt=/x", 'txt-record=a,' . ('x' x 1011) . 'dhcp-script=/x', ('x' x 5000),
+    'no-hosts' . (' ' x 3000) . 'dhcp-script=/x', 'conf-file=', '=x', 'conf-file',
+);
+for my $i (0 .. $#bypass) {
+    my ($o) = main::check_conf("$bypass[$i]\n");
+    is_deeply([ grep { /script|conf-|[^\x20-\x7e]/ || length > 1000 } @$o ], [], "bypass attempt $i");
+}
+{
+    # line continuation does not exist: every physical line is checked on its own
+    my ($o, $r) = main::check_conf("no-hosts \\\ndhcp-script=/x\ntxt-record=a,\\\nconf-file=/x\n");
+    is_deeply($o, [], 'continuation: nothing accepted');
+    is(scalar @$r, 4, 'continuation: every line reported');
+    ($o) = main::check_conf("#" . ('x' x 3000) . "dhcp-script=/x\nno-hosts # " . ('y' x 3000) . "dhcp-script=/x\n");
+    is_deeply($o, ['no-hosts'], 'long comments are not copied');
+    ($o, $r) = main::check_conf("cache-size=100\ncache-size=200\ndhcp-script=/a\ndhcp-script=/b\n");
+    is_deeply([ scalar @$o, scalar @$r ], [ 2, 2 ], 'duplicate keys are checked one by one');
+}
+
+# --- hosts file ------------------------------------------------------------------------
+{
+    my ($h, $e) = main::check_hosts("# own\n192.168.1.10  nas nas.home.lan # disk\n\nfd00::1 v6\n");
+    is_deeply($h, ['192.168.1.10 nas nas.home.lan', 'fd00::1 v6'], 'hosts: accepted');
+    is_deeply($e, [], 'hosts: no errors');
+    ($h, $e) = main::check_hosts("1.2.3 x\n192.168.1.1 bad_name\n192.168.1.2\n192.168.1.3 " . ('a' x 1200) . "\n192.168.1.4 a\x01b\n");
+    is_deeply($h, [], 'hosts: bad lines not accepted');
+    is_deeply([ map { "$_->{field} $_->{reason}" } @$e ], [ 'hosts:1 invalid_ip', 'hosts:2 invalid_hostname', 'hosts:3 invalid_hostname',
+        'hosts:4 line_too_long', 'hosts:5 invalid_hostname' ], 'hosts: line numbers and reasons');
+}
+my $b = main::build("domain=home.lan\ndhcp-script=/tmp/evil\n", "192.168.1.10 nas\n");
 my $conf = main::render_conf($b);
 like($conf, qr{^dhcp-leasefile=/var/lib/dnsmasq-loxberry/dnsmasq\.leases$}m, 'build: lease file in root-owned folder');
 like($conf, qr{^addn-hosts=/etc/dnsmasq-loxberry/hosts$}m, 'build: hosts file in root-owned folder');
-like($conf, qr{^dhcp-range=192\.168\.1\.100,192\.168\.1\.200,12h$}m, 'build: dhcp-range');
-like($conf, qr{^dhcp-host=aa:bb:cc:dd:ee:ff,192\.168\.1\.50,printer$}m, 'build: static lease');
-like($conf, qr{^server=1\.1\.1\.1$}m, 'build: upstream server');
-like($conf, qr{^cache-size=300$}m, 'build: extra option accepted');
-unlike($conf, qr/dhcp-script/, 'build: dhcp-script from extra options never reaches the config');
-is(scalar @{ $b->{rejected} }, 1, 'build: rejected extra line reported');
-is_deeply($b->{hosts}, ['192.168.1.10 nas nas.home.lan'], 'build: hosts');
+unlike($conf, qr/dhcp-script/, 'build: dhcp-script never reaches the config');
 
-# Invalid structured values are errors; nothing is generated from them
-for my $case (
-    [ 'DNS.domain',        sub { $_[0]{DNS}{domain} = 'bad domain;id' } ],
-    [ 'DNS.upstream[1]',   sub { $_[0]{DNS}{upstream} = ['1.1.1.1;rm'] } ],
-    [ 'DHCP.range_start',  sub { $_[0]{DHCP}{range_start} = '999.1.1.1' } ],
-    [ 'DHCP.lease_time',   sub { $_[0]{DHCP}{lease_time} = '12h,dhcp-script=/x' } ],
-    [ 'DHCP.router',       sub { $_[0]{DHCP}{router} = '1.1.1.1,2.2.2.2' } ],
-    [ 'DHCP.static[1].mac', sub { $_[0]{DHCP}{static}[0]{mac} = 'zz' } ],
-    [ 'DHCP.static[1].name', sub { $_[0]{DHCP}{static}[0]{name} = "x\ndhcp-script=/x" } ],
-    [ 'HOSTS[1].ip',       sub { $_[0]{HOSTS}[0]{ip} = '1.2.3' } ],
-    [ 'HOSTS[1].names',    sub { $_[0]{HOSTS}[0]{names} = 'bad_name' } ],
-    [ 'DNS.cache_size',    sub { $_[0]{DNS}{cache_size} = '1;x' } ],
-    [ 'DNS.interfaces',    sub { $_[0]{DNS}{interfaces} = ['eth0 --x'] } ],
-) {
-    my $c = JSON::PP->new->decode(JSON::PP->new->encode($cfg));
-    $case->[1]->($c);
-    my $r = main::build($c);
-    ok((grep { $_->{field} eq $case->[0] } @{ $r->{errors} }), "build: error for $case->[0]");
+# --- Round trip: load and save unchanged gives the same bytes ----------------------------
+sub slurp_raw { my ($p) = @_; open(my $fh, '<:raw', $p) or return undef; local $/; return scalar <$fh>; }
+sub put_file { my ($p, $c) = @_; open(my $o, '>:raw', $p) or die "$p: $!"; print $o $c; close $o; }
+sub via_json { my ($c) = @_; my $j = JSON::PP->new->utf8->canonical; return $j->decode($j->encode($c)); }
+my $sample = <<'CONF';
+# Kopfzeile mit Umlaut: für das Büro
+  no-hosts   # trailing comment
+
+bogus-priv
+bogus-priv
+domain=old.lan
+domain=home.lan
+local=/home.lan/
+local=/other/
+server = 1.1.1.1
+server=/corp.lan/10.0.0.1
+dhcp-option=option:router,192.168.1.1 # gateway
+dhcp-option=tag:guest,3,192.168.2.1
+server=9.9.9.9
+dhcp-range=192.168.1.100,192.168.1.200,12h
+dhcp-range=set:guest,192.168.2.10,192.168.2.20,1h
+dhcp-host=aa:bb:cc:dd:ee:ff,printer,192.168.1.50              #.222
+cache-size=300
+dhcp-script=/tmp/evil
+something unknown
+CONF
+my $sample_hosts = "# own entries\n192.168.1.10   nas\tnas.home.lan  # disk\n\n192.168.1.11 tv\n";
+my %variants = (
+    'LF'                   => [ $sample, $sample_hosts ],
+    'CRLF'                 => [ map { (my $x = $_) =~ s/\n/\r\n/g; $x } $sample, $sample_hosts ],
+    'no final newline'     => [ map { (my $x = $_) =~ s/\n\z//; $x } $sample, $sample_hosts ],
+    'Latin-1 comment'      => [ "# B\xfcro\nno-hosts\n", "# B\xfcro\n" ],
+    'switched-off DHCP'    => [ "#off:dhcp-range=192.168.1.100,192.168.1.200\ndhcp-authoritative\n", '' ],
+    'two ranges, both off' => [ "#off:dhcp-range=10.0.0.1,10.0.0.2\n#off:dhcp-range=10.0.1.1,10.0.1.2,1h # b\n", '' ],
+    'empty files'          => [ '', '' ],
+);
+for my $name (sort keys %variants) {
+    my ($c, $h) = @{ $variants{$name} };
+    my $d = tempdir(CLEANUP => 1);
+    put_file("$d/dnsmasq.conf", $c);
+    put_file("$d/hosts", $h);
+    put_file("$d/settings.ini", "ENABLED=1\nSORT_BY_IP=0\n");
+    my ($cfg) = DNSmasqPlugin::load($d);
+    my $ui = via_json($cfg);
+    is_deeply(DNSmasqPlugin::merge_conf($c, $ui), $c, "round trip $name: dnsmasq.conf unchanged");
+    is_deeply(DNSmasqPlugin::merge_hosts($h, $ui->{HOSTS}), $h, "round trip $name: hosts unchanged");
 }
-# no injected line in any generated output
-for my $line (@{ $b->{lines} }) { unlike($line, qr/script|conf-file|conf-dir/, "no dangerous line: $line"); }
+{
+    my $d = tempdir(CLEANUP => 1);
+    put_file("$d/dnsmasq.conf", $sample);
+    put_file("$d/hosts", $sample_hosts);
+    put_file("$d/settings.ini", "# hand written\nENABLED=1\n");
+    my ($cfg) = DNSmasqPlugin::load($d);
+    is($cfg->{DNS}{domain}, 'home.lan', 'fields: last domain wins');
+    ok($cfg->{DNS}{local_domain}, 'fields: local domain');
+    is_deeply($cfg->{DNS}{upstream}, [ '1.1.1.1', '9.9.9.9' ], 'fields: upstream');
+    is($cfg->{DHCP}{router}, '192.168.1.1', 'fields: router');
+    is($cfg->{DHCP}{static}[0]{ip}, '192.168.1.50', 'fields: static lease in any order');
+    like($cfg->{EXTRA}, qr{^local=/other/$}m, 'extra: other local=');
+    like($cfg->{EXTRA}, qr{^dhcp-range=set:guest}m, 'extra: tagged range');
+    like($cfg->{EXTRA}, qr{^something unknown$}m, 'extra: unknown line');
+    my @r = DNSmasqPlugin::save($d, via_json($cfg));
+    is_deeply(\@r, [], 'save unchanged: ok');
+    is(slurp_raw("$d/dnsmasq.conf"), $sample, 'save unchanged: same dnsmasq.conf');
+    is(slurp_raw("$d/hosts"), $sample_hosts, 'save unchanged: same hosts');
+
+    my $expect = sub {
+        my ($name, $change, $from, $to) = @_;
+        my $c = via_json($cfg);
+        $change->($c);
+        (my $want = $sample) =~ s/\Q$from\E/$to/ or die "test $name: $from";
+        is(DNSmasqPlugin::merge_conf($sample, $c), $want, "change: $name");
+    };
+    $expect->('router, comment kept', sub { $_[0]{DHCP}{router} = '192.168.1.254' },
+        'router,192.168.1.1 # gateway', 'router,192.168.1.254 # gateway');
+    $expect->('upstream replaced in place', sub { $_[0]{DNS}{upstream}[0] = '8.8.8.8' }, "server = 1.1.1.1\n", "server=8.8.8.8\n");
+    $expect->('upstream added after the previous one', sub { splice @{ $_[0]{DNS}{upstream} }, 1, 0, '8.8.8.8' },
+        "server = 1.1.1.1\n", "server = 1.1.1.1\nserver=8.8.8.8\n");
+    $expect->('upstream removed', sub { shift @{ $_[0]{DNS}{upstream} } }, "server = 1.1.1.1\n", '');
+    $expect->('domain and its local line', sub { $_[0]{DNS}{domain} = 'new.lan' },
+        "domain=old.lan\ndomain=home.lan\nlocal=/home.lan/\n", "domain=new.lan\nlocal=/new.lan/\n");
+    $expect->('flag off removes all lines of it', sub { $_[0]{DNS}{bogus_priv} = JSON::PP::false }, "bogus-priv\nbogus-priv\n", '');
+    $expect->('flag on is appended', sub { $_[0]{DNS}{log_queries} = JSON::PP::true }, "unknown\n", "unknown\nlog-queries\n");
+    $expect->('DHCP off keeps the range', sub { $_[0]{DHCP}{enabled} = JSON::PP::false },
+        'dhcp-range=192.168.1.100', '#off:dhcp-range=192.168.1.100');
+    $expect->('static lease changed, comment kept', sub { $_[0]{DHCP}{static}[0]{ip} = '192.168.1.51' },
+        'ff,printer,192.168.1.50              #.222', 'ff,192.168.1.51,printer              #.222');
+    $expect->('one advanced line changed', sub { $_[0]{EXTRA} =~ s/something unknown/filterwin2k/ }, 'something unknown', 'filterwin2k');
+    $expect->('advanced line removed', sub { $_[0]{EXTRA} =~ s/^dhcp-script=.*\n//m }, "dhcp-script=/tmp/evil\n", '');
+    my $c = via_json($cfg);
+    $c->{HOSTS}[1]{names} = 'tv box';
+    is(DNSmasqPlugin::merge_hosts($sample_hosts, $c->{HOSTS}), "# own entries\n192.168.1.10   nas\tnas.home.lan  # disk\n\n192.168.1.11 tv box\n", 'change: one hosts line');
+
+    # switching DHCP off and on again restores the file
+    $c = via_json($cfg);
+    $c->{DHCP}{enabled} = JSON::PP::false;
+    my $off = DNSmasqPlugin::merge_conf($sample, $c);
+    $c->{DHCP}{enabled} = JSON::PP::true;
+    is(DNSmasqPlugin::merge_conf($off, $c), $sample, 'DHCP off and on: same file');
+
+    # form check: nothing is written for wrong input
+    for my $case (
+        [ 'DNS.domain', sub { $_[0]{DNS}{domain} = "a\ndhcp-script=/x" } ], [ 'DNS.upstream[1]', sub { $_[0]{DNS}{upstream} = ['1.1.1.1;rm'] } ],
+        [ 'DHCP.range_start', sub { $_[0]{DHCP}{range_start} = '999.1.1.1' } ], [ 'DHCP.lease_time', sub { $_[0]{DHCP}{lease_time} = '12h,x' } ],
+        [ 'DHCP.router', sub { $_[0]{DHCP}{router} = '1.1.1' } ], [ 'DHCP.static[1].mac', sub { $_[0]{DHCP}{static}[0]{mac} = 'zz' } ],
+        [ 'DHCP.static[1].name', sub { $_[0]{DHCP}{static}[0]{name} = 'a,b' } ], [ 'HOSTS[1].ip', sub { $_[0]{HOSTS}[0]{ip} = '1.2.3' } ],
+        [ 'HOSTS[1].names', sub { $_[0]{HOSTS}[0]{names} = 'a #b' } ], [ 'DNS.cache_size', sub { $_[0]{DNS}{cache_size} = '1;x' } ],
+        [ 'DNS.interfaces', sub { $_[0]{DNS}{interfaces} = ['eth0/x'] } ], [ 'HOSTS', sub { $_[0]{HOSTS} = 'x' } ],
+    ) {
+        my $bad = via_json($cfg);
+        $case->[1]->($bad);
+        ok((grep { $_->{field} eq $case->[0] } @{ DNSmasqPlugin::check_form($bad) }), "form: error for $case->[0]");
+    }
+    is_deeply(DNSmasqPlugin::check_form(via_json($cfg)), [], 'form: the loaded sample has no errors');
+}
+
+# --- Large block lists stay fast and keep their order -----------------------------------
+{
+    my $big = join('', map { "address=/ad$_.example/\n" } 1 .. 8000);
+    my $d = tempdir(CLEANUP => 1);
+    put_file("$d/dnsmasq.conf", $big);
+    my ($cfg) = DNSmasqPlugin::load($d);
+    my $t = time;
+    my $c = via_json($cfg);
+    is(DNSmasqPlugin::merge_conf($big, $c), $big, 'big file: unchanged');
+    $c->{EXTRA} =~ s{ad2\.example}{first.example};
+    $c->{EXTRA} =~ s{ad7999\.example}{last.example};
+    (my $want = $big) =~ s{ad2\.example}{first.example};
+    $want =~ s{ad7999\.example}{last.example};
+    ok(DNSmasqPlugin::merge_conf($big, $c) eq $want, 'big file: two changes far apart');
+    ok(time - $t < 20, 'big file: fast enough');
+}
+
+# --- Fresh installation and reset ---------------------------------------------------------
+{
+    my $d = tempdir(CLEANUP => 1);
+    my ($cfg) = DNSmasqPlugin::load($d);
+    ok(!$cfg->{MAIN}{enabled}, 'fresh: disabled');
+    is(slurp_raw("$d/dnsmasq.conf"), DNSmasqPlugin::default_conf(), 'fresh: default dnsmasq.conf');
+    ok(-f "$d/hosts" && -f "$d/settings.ini" && !-e "$d/pluginconfig.json", 'fresh: hosts and settings.ini, no JSON');
+    my @w = main::check_conf(slurp_raw("$d/dnsmasq.conf"));
+    is_deeply([ @w[1, 2] ], [ [], [] ], 'fresh: defaults pass the helper');
+    put_file("$d/dnsmasq.conf", "domain=x.lan\n");
+    put_file("$d/settings.ini", "ENABLED=1\nSORT_BY_IP=0\n");
+    is_deeply([ DNSmasqPlugin::reset_config($d) ], [], 'reset: ok');
+    is(slurp_raw("$d/dnsmasq.conf"), DNSmasqPlugin::default_conf(), 'reset: defaults');
+    is_deeply(DNSmasqPlugin::settings($d), { ENABLED => 0, SORT_BY_IP => 0, MIGRATED => 0 }, 'reset: disabled, sorting kept');
+}
 
 # --- Missing nmap: notice only, no error ------------------------------------------------
 {
     no warnings qw(redefine once);
-    my $json = JSON::PP->new->canonical->encode($cfg);
-    local *main::read_as_lbuser = sub { return $json };
+    my $text = "no-hosts\ndhcp-range=192.168.1.100,192.168.1.200,12h\n";
+    local *main::load_config = sub { return ({ 'dnsmasq.conf' => $text, hosts => '' }, undef) };
     local *main::have_nmap = sub { return 0 };
     my $r = main::cmd_apply('unused', 1);
     ok($r->{ok}, 'nmap missing: not an error');
@@ -115,9 +289,7 @@ for my $line (@{ $b->{lines} }) { unlike($line, qr/script|conf-file|conf-dir/, "
     $r = main::cmd_apply('unused', 1);
     ok(!(grep { $_ eq 'dhcp_probe_unavailable' } @{ $r->{messages} }), 'nmap present: no notice');
     local *main::have_nmap = sub { return 0 };
-    my $off = JSON::PP->new->decode($json);
-    $off->{DHCP}{enabled} = JSON::PP::false;
-    $json = JSON::PP->new->encode($off);
+    $text = "no-hosts\n";
     $r = main::cmd_apply('unused', 1);
     ok(!(grep { $_ eq 'dhcp_probe_unavailable' } @{ $r->{messages} }), 'nmap missing without DHCP: no notice');
 }
@@ -138,11 +310,11 @@ SKIP: {
     is($rc, 77, 'remove as non-root: refused (77)');
 }
 
-# --- Migration of the old configuration ---------------------------------------------
+# --- Takeover of the old configuration (DNSmasq*.cfg) --------------------------------
 my $dir = tempdir(CLEANUP => 1);
-sub put { my ($n, $c) = @_; open(my $o, '>', "$dir/$n") or die $!; print $o $c; close $o; }
-put('DNSmasq.cfg', "CONTROL_PORT=50003\nDNSMASQ_USE=on\nSORT_BY_IP=off\n");
-put('DNSmasq_dnsmasq.cfg', <<'OLD');
+sub put { my ($n, $c) = @_; put_file("$dir/$n", $c); }
+my $old_main = "CONTROL_PORT=50003\nDNSMASQ_USE=on\nSORT_BY_IP=off\n";
+my $old_conf = <<'OLD';
 no-hosts 
 no-resolv  
 bogus-priv
@@ -151,6 +323,7 @@ server=192.168.178.1
 local=/woersty/
 expand-hosts
 
+# comment of the user
 dhcp-range=192.168.178.2,192.168.178.253,30m
 dhcp-option=option:router,192.168.178.1
 dhcp-option=option:ntp-server,130.149.7.7
@@ -160,31 +333,130 @@ dhcp-script=/opt/loxberry/evil.sh
 conf-dir=/etc/dnsmasq.d/,*.conf
 user=dnsmasq
 OLD
-put('DNSmasq_hosts.cfg', "192.168.178.222 example\n# c\n192.168.178.223 a b # x\n");
-my $m = DNSmasqPlugin::migrate_legacy($dir);
-ok($m, 'migration: old configuration found');
-ok(-e "$dir/pluginconfig.json", 'migration: pluginconfig.json written');
-ok(-e "$dir/DNSmasq_dnsmasq.cfg", 'migration: old files untouched');
-ok($m->{MAIN}{enabled}, 'migration: enabled');
-is($m->{DNS}{domain}, 'woersty', 'migration: domain');
-is_deeply($m->{DNS}{upstream}, ['192.168.178.1'], 'migration: upstream');
-is($m->{DHCP}{range_start}, '192.168.178.2', 'migration: dhcp range');
-is($m->{DHCP}{lease_time}, '30m', 'migration: lease time');
-is($m->{DHCP}{router}, '192.168.178.1', 'migration: router');
-is_deeply($m->{DHCP}{ntp_servers}, ['130.149.7.7'], 'migration: ntp');
-is(scalar @{ $m->{DHCP}{static} }, 2, 'migration: static leases');
-is($m->{DHCP}{static}[1]{ip}, '192.168.178.40', 'migration: static lease without name');
-is_deeply($m->{HOSTS}[1], { ip => '192.168.178.223', names => 'a b' }, 'migration: hosts');
-is($m->{EXTRA}, 'dhcp-script=/opt/loxberry/evil.sh', 'migration: only the dangerous line stays visible, system lines dropped');
-my $mb = main::build($m);
-is_deeply($mb->{errors}, [], 'migration: result passes the helper validation');
-is(scalar @{ $mb->{rejected} }, 1, 'migration: dhcp-script is rejected by the helper');
-unlike(main::render_conf($mb), qr/dhcp-script/, 'migration: dhcp-script not in the generated config');
-my $again = DNSmasqPlugin::load($dir);
-is($again->{DNS}{domain}, 'woersty', 'load: reads the migrated JSON');
-my $empty = tempdir(CLEANUP => 1);
-ok(!DNSmasqPlugin::migrate_legacy($empty), 'migration: nothing to do without old files');
-ok(DNSmasqPlugin::defaults()->{DNS}, 'load: defaults on a fresh install');
+my $old_hosts = "192.168.178.222 example\n# c\n192.168.178.223 a b # x\n";
+put('DNSmasq.cfg', $old_main); put('DNSmasq_dnsmasq.cfg', $old_conf); put('DNSmasq_hosts.cfg', $old_hosts);
+is((DNSmasqPlugin::migrate($dir))[0], 'legacy', 'legacy: taken over');
+(my $want = $old_conf) =~ s/^(conf-dir|user)=/#not taken over: $1=/mg;
+is(slurp_raw("$dir/dnsmasq.conf"), $want, 'legacy: every line kept, system lines as comments');
+is(slurp_raw("$dir/hosts"), $old_hosts, 'legacy: hosts file kept as it is');
+is_deeply(DNSmasqPlugin::settings($dir), { ENABLED => 1, SORT_BY_IP => 0, MIGRATED => 1 }, 'legacy: switches');
+is_deeply([ map { slurp_raw("$dir/$_") } qw(DNSmasq.cfg DNSmasq_dnsmasq.cfg DNSmasq_hosts.cfg) ], [ $old_main, $old_conf, $old_hosts ], 'legacy: old files untouched');
+my ($m) = DNSmasqPlugin::load($dir);
+is($m->{DNS}{domain}, 'woersty', 'legacy: domain');
+is($m->{DHCP}{range_start}, '192.168.178.2', 'legacy: dhcp range');
+is(scalar @{ $m->{DHCP}{static} }, 2, 'legacy: static leases');
+is_deeply($m->{HOSTS}[1], { ip => '192.168.178.223', names => 'a b' }, 'legacy: hosts');
+my $mb = main::build(slurp_raw("$dir/dnsmasq.conf"), slurp_raw("$dir/hosts"));
+is_deeply($mb->{errors}, [], 'legacy: result passes the helper');
+is_deeply([ map { $_->{option} } @{ $mb->{rejected} } ], ['dhcp-script'], 'legacy: only dhcp-script is rejected');
+put('dnsmasq.conf', "no-hosts\n");
+is((DNSmasqPlugin::migrate($dir))[0], 'none', 'legacy: second run does nothing');
+is(slurp_raw("$dir/dnsmasq.conf"), "no-hosts\n", 'legacy: later changes are not overwritten');
+unlink "$dir/hosts";
+is((DNSmasqPlugin::migrate($dir))[0], 'legacy', 'legacy: interrupted run is completed');
+is_deeply([ slurp_raw("$dir/dnsmasq.conf"), slurp_raw("$dir/hosts") ], [ "no-hosts\n", $old_hosts ], 'legacy: only the missing file is written');
+
+# --- Takeover of pluginconfig.json (intermediate versions), newer than the .cfg files -----------
+{
+    $dir = tempdir(CLEANUP => 1);
+    my $old = DNSmasqPlugin::defaults();
+    $old->{MAIN}{enabled} = JSON::PP::true;
+    $old->{DNS}{domain} = 'home.lan';
+    $old->{DNS}{upstream} = ['1.1.1.1', '192.168.1.1'];
+    $old->{DNS}{cache_size} = '300';
+    $old->{DHCP} = { %{ $old->{DHCP} }, enabled => JSON::PP::true, range_start => '192.168.1.100', range_end => '192.168.1.200',
+        router => '192.168.1.1', dns_servers => ['192.168.1.2', '192.168.1.3'],
+        static => [ { mac => 'aa:bb:cc:dd:ee:ff', ip => '192.168.1.50', name => 'printer', lease_time => '' } ] };
+    $old->{HOSTS} = [ { ip => '192.168.1.10', names => 'nas nas.home.lan' } ];
+    $old->{EXTRA} = "# B\x{fc}ro\nfilterwin2k\ndhcp-script=/tmp/evil";
+    my $raw = JSON::PP->new->utf8->canonical->pretty->encode($old);
+    put('pluginconfig.json', $raw); put('DNSmasq.cfg', $old_main); put('DNSmasq_dnsmasq.cfg', $old_conf);
+    is((DNSmasqPlugin::migrate($dir))[0], 'json', 'json: taken over, not the older .cfg files');
+    is(slurp_raw("$dir/pluginconfig.json"), $raw, 'json: old file untouched');
+    my ($c) = DNSmasqPlugin::load($dir);
+    for my $k (qw(domain upstream cache_size)) { is_deeply($c->{DNS}{$k}, $old->{DNS}{$k}, "json: DNS.$k"); }
+    for my $k (qw(enabled range_start range_end lease_time router dns_servers static)) { is_deeply($c->{DHCP}{$k}, $old->{DHCP}{$k}, "json: DHCP.$k"); }
+    is_deeply($c->{HOSTS}, $old->{HOSTS}, 'json: hosts');
+    is($c->{EXTRA}, $old->{EXTRA}, 'json: advanced options with comment and umlaut');
+    ok($c->{MAIN}{enabled}, 'json: enabled');
+    my $jb = main::build(slurp_raw("$dir/dnsmasq.conf"), slurp_raw("$dir/hosts"));
+    is_deeply($jb->{errors}, [], 'json: result passes the helper');
+    is(scalar @{ $jb->{rejected} }, 1, 'json: dhcp-script rejected');
+    my $conf1 = slurp_raw("$dir/dnsmasq.conf");
+    is((DNSmasqPlugin::migrate($dir))[0], 'none', 'json: repeatable');
+    is(slurp_raw("$dir/dnsmasq.conf"), $conf1, 'json: unchanged by second run');
+
+    # an old file that cannot be read is an error, not a reason to write defaults
+    if ($^O eq 'linux') {
+        my $u = tempdir(CLEANUP => 1);
+        symlink('/nonexistent', "$u/pluginconfig.json") or die;
+        my @r = DNSmasqPlugin::migrate($u);
+        is_deeply(\@r, [ undef, 'config_symlink', 'pluginconfig.json' ], 'json as link: error');
+        ok(!-e "$u/dnsmasq.conf", 'json as link: nothing written');
+    }
+
+    # a damaged JSON falls back to the older files; an injected newline gives no option
+    $dir = tempdir(CLEANUP => 1);
+    put('pluginconfig.json', '{ broken'); put('DNSmasq_dnsmasq.cfg', $old_conf);
+    { local $SIG{__WARN__} = sub {}; is((DNSmasqPlugin::migrate($dir))[0], 'legacy', 'json damaged: .cfg files used'); }
+    my ($conf) = DNSmasqPlugin::from_json({ DHCP => { static => [ { mac => 'aa:bb:cc:dd:ee:ff', name => "x\ndhcp-script=/x" } ] } });
+    unlike($conf, qr/^dhcp-script/m, 'json: line break in a value does not make a new line');
+}
+{
+    my $d = tempdir(CLEANUP => 1);
+    put_file("$d/DNSmasq.cfg", $old_main);
+    my $out = `perl '$root/bin/migrate.pl' '$d' 2>&1`;
+    is($? >> 8, 0, 'migrate.pl: ok');
+    ok(-f "$d/dnsmasq.conf" && -f "$d/settings.ini", 'migrate.pl: files written');
+}
+
+# --- Symbolic links in the config folder ------------------------------------------------------
+SKIP: {
+    skip 'needs Linux', 14 unless $^O eq 'linux';
+    my $d = tempdir(CLEANUP => 1);
+    chmod 0755, $d;
+    put_file("$d/secret", "no-hosts\nENABLED=1\n");
+    chmod 0644, "$d/secret";
+    for my $name (qw(dnsmasq.conf hosts settings.ini)) {
+        my $cfg = tempdir(DIR => $d);
+        chmod 0755, $cfg;
+        symlink("$d/secret", "$cfg/$name") or die;
+        my (undef, $reason, $file) = DNSmasqPlugin::load($cfg);
+        is_deeply([ $reason, $file ], [ 'config_symlink', $name ], "plugin refuses a linked $name");
+        is(slurp_raw("$d/secret"), "no-hosts\nENABLED=1\n", "linked $name: target unchanged");
+    }
+    no warnings qw(redefine once);
+    local *main::read_command = do {
+        my @orig = main::read_command('F', 1);
+        my $code = $orig[6];
+        sub { return ('/usr/bin/perl', '-e', $code, '--', @_) };
+    };
+    is_deeply([ (main::read_command('F', 1))[-2, -1] ], [ 'F', 1 ], 'helper reader: file and limit are arguments');
+    symlink("$d/secret", "$d/dnsmasq.conf") or die;
+    is_deeply([ main::read_as_lbuser("$d/dnsmasq.conf") ], [ undef, 'config_symlink' ], 'helper refuses a link');
+    is_deeply([ main::read_as_lbuser("$d/secret") ], [ "no-hosts\nENABLED=1\n", undef ], 'helper reads a regular file');
+    put_file("$d/big", 'x' x 300000);
+    is_deeply([ main::read_as_lbuser("$d/big") ], [ undef, 'config_too_large' ], 'helper refuses a huge file');
+    system('mkfifo', "$d/fifo");
+    is_deeply([ main::read_as_lbuser("$d/fifo") ], [ undef, 'config_symlink' ], 'helper does not hang on a FIFO');
+    my $l = tempdir(CLEANUP => 1);
+    symlink("$d/secret", "$l/settings.ini") or die;
+    ok(!main::plugin_enabled($l), 'boot: a linked settings.ini does not enable the plugin');
+    symlink("$d/secret", "$l/dnsmasq.conf") or die;
+    is_deeply((main::load_config($l))[1], { field => 'dnsmasq.conf', reason => 'config_symlink' }, 'helper: linked dnsmasq.conf is an error');
+}
+like(join(' ', main::read_command('F', 1)), qr{^/sbin/runuser -u loxberry -- /usr/bin/perl}, 'helper reads as user loxberry, not as root');
+
+# --- Files of other plugins are only read ----------------------------------------------------
+{
+    my $d = tempdir(CLEANUP => 1);
+    put_file("$d/weather4lox.conf", "address=/x/1.2.3.4 <script>\n");
+    put_file("$d/loxberry-dnsmasq.conf", "own\n");
+    my $f = DNSmasqPlugin::foreign_files($d);
+    is_deeply([ map { $_->{name} } @$f ], ['weather4lox.conf'], 'others: own file is not listed');
+    is($f->[0]{text}, "address=/x/1.2.3.4 <script>\n", 'others: content as data');
+    like(read_file("$root/webfrontend/html/dnsmasq.js"), qr/el\("pre", \{\}, f\.readable/, 'others: written as text, not as HTML');
+}
 
 # --- Coexistence with Weather4Lox (/etc/dnsmasq.d/weather4lox.conf) ---------------------------
 {
@@ -311,7 +583,7 @@ my %jsused = map { $_ => 1 } grep { !/_$/ } $js =~ /\btr\("([A-Za-z0-9_]+)"/g;  
 is_deeply([grep { !exists $en->{"JS.$_"} } sort keys %jsused], [], 'js: all texts exist in the language files');
 # every error reason the helper and the CGI can produce has a text
 for my $r (qw(invalid_hostname invalid_ip invalid_time invalid_mac invalid_interface invalid_number config_unreadable
-              config_invalid_json empty_configuration mkdir_failed write_failed dnsmasq_test_failed dnsmasq_test_failed_other start_failed
+              config_symlink config_too_large invalid_value line_too_long empty_configuration mkdir_failed write_failed dnsmasq_test_failed dnsmasq_test_failed_other start_failed
               helper_failed forbidden_characters option_not_allowed forbidden invalid_json save_failed internal_error request_failed
               http_error unexpected_response server_unreachable
               stop_failed weather4lox_stop_blocked legacy_config_present restart_config_invalid)) {
@@ -330,6 +602,7 @@ for my $f ('daemon/daemon', 'uninstall/uninstall', 'postroot.sh', 'postinstall.s
     system("bash -n '$root/$f'");
     is($? >> 8, 0, "bash -n $f");
 }
+ok(!-e "$root/webfrontend/htmlauth/bin/server_control.pl", 'not shipped: the old control server');
 for my $f ('sbin/dnsmasq-root', 'bin/lib/DNSmasqPlugin.pm', 'bin/migrate.pl') {
     system("perl -I'$root/bin/lib' -c '$root/$f' >" . ($^O eq 'MSWin32' ? 'NUL' : '/dev/null') . " 2>&1");
     is($? >> 8, 0, "perl -c $f");

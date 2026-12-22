@@ -10,11 +10,10 @@
 # plugin's config folder (writable by "loxberry"), "loxberry" could put options
 # like dhcp-script= or conf-file= in there and run code as root.
 #
-# So this helper reads the plugin's structured configuration (pluginconfig.json)
-# as user "loxberry" (so symlinks cannot be used to read other files), checks
-# every field strictly, generates the dnsmasq configuration itself, filters the
-# free-text "extra options" against a whitelist, writes the result into
-# root-owned files and (re)starts dnsmasq.
+# So dnsmasq never reads a file that "loxberry" can write. This helper reads the
+# plugin's files (dnsmasq.conf, hosts, settings.ini) as user "loxberry" and
+# without following symlinks, checks every line against a whitelist and checks
+# the values, writes its own root-owned copy and (re)starts dnsmasq.
 #
 # Usage: dnsmasq-root <command>        (no other arguments are accepted)
 #   check    validate the configuration, change nothing (report only)
@@ -36,7 +35,7 @@ use JSON::PP ();
 use Socket qw(inet_pton AF_INET AF_INET6);
 
 my $PLUGIN   = "dnsmasq";
-my $LBUSER   = "loxberry";
+our $LBUSER  = "loxberry";
 
 our %P = (
     confdir   => "/etc/dnsmasq.d",
@@ -52,7 +51,7 @@ our %P = (
     defaults  => "/etc/default/dnsmasq",
 );
 
-# --- Whitelist for the free-text "extra options" ------------------------------
+# --- Whitelist of options -----------------------------------------------------
 # NOT allowed (examples): dhcp-script, dhcp-luascript, conf-file, conf-dir, user,
 # group, pid-file, log-facility, dhcp-leasefile, addn-hosts, hostsdir, resolv-file,
 # dhcp-hostsfile, dhcp-optsfile, enable-tftp, tftp-root, read-ethers, ...
@@ -71,172 +70,172 @@ our %ALLOWED_VALUED = map { $_ => 1 } qw(
     txt-record mx-host mx-target ptr-record bogus-nxdomain ignore-address alias port);
 
 my $MAX_LINE    = 1000;
-my $HOSTNAME_RE = qr/^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
-my $LABEL_RE    = qr/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/;
-my $MAC_RE      = qr/^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/;
-my $TIME_RE     = qr/^(?:[0-9]{1,6}[smhd]?|infinite)$/;
-my $IFACE_RE    = qr/^[A-Za-z0-9._-]{1,15}$/;
-my $EXTRA_CHARS = qr/^[A-Za-z0-9_.:,\/=@*+!~# -]+$/;
+my $MAX_FILE    = 262144;
+my $HOSTNAME_RE = qr/\A(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\z/;
+my $NAME_RE     = qr/\A[A-Za-z0-9_*.-]+\z/;           # domains in server=, address=, ...
+my $TIME_RE     = qr/\A(?:[0-9]{1,6}[smhdw]?|infinite|deprecated)\z/;
+my $IFACE_RE    = qr/\A[A-Za-z0-9._:*-]{1,16}\z/;
+my $CHARS       = qr/\A[A-Za-z0-9_.:,\/=@*+!~# -]+\z/;   # printable ASCII, no quotes or backslashes
 
 sub is_ip {
     my ($ip, $v6ok) = @_;
-    return 0 unless defined $ip && $ip =~ /^[0-9A-Fa-f.:]+$/;
-    return 1 if $ip =~ /^[0-9.]+$/ && defined inet_pton(AF_INET, $ip) && $ip !~ /(?:^|\.)0[0-9]/;
+    return 0 unless defined $ip && $ip =~ /\A[0-9A-Fa-f.:]+\z/;
+    return 1 if $ip =~ /\A[0-9.]+\z/ && defined inet_pton(AF_INET, $ip) && $ip !~ /(?:^|\.)0[0-9]/;
     return 1 if $v6ok && $ip =~ /:/ && defined inet_pton(AF_INET6, $ip);
     return 0;
 }
 
-# --- Free-text options: whitelist ---------------------------------------------
-# Returns (\@accepted_lines, \@rejected) ; rejected = [{line=>N, text=>..., reason=>...}]
-sub filter_extra {
+# --- Values of the allowed options --------------------------------------------
+sub ip_prefix { my ($v) = @_; my ($ip, $len) = split m{/}, $v, 2; return is_ip($ip, 1) && (!defined $len || $len =~ /\A[0-9]{1,3}\z/); }
+sub ip_port   { my ($v) = @_; my ($ip, $port) = split /#/, $v, 2; return is_ip($ip, 1) && (!defined $port || $port =~ /\A[0-9]{1,5}\z/); }
+sub upstream  {                                     # ip[#port][@source]...
+    my ($first, @src) = split /@/, $_[0], -1;
+    return ip_port($first) && !grep { !ip_port($_) && $_ !~ $IFACE_RE } @src;
+}
+sub looks_like_ipv4 { return $_[0] =~ /\A[0-9]+(?:\.[0-9]+)+\z/; }
+
+my %NUMBER = map { $_ => 1 } qw(cache-size dns-forward-max dhcp-lease-max local-ttl neg-ttl max-ttl max-cache-ttl min-cache-ttl port);
+
+# Returns undef if the value of an allowed option is fine, else the reason.
+sub check_value {
+    my ($k, $v) = @_;
+    my @p = map { my $x = $_; $x =~ s/\A +//; $x =~ s/ +\z//; $x } split /,/, $v, -1;
+    if ($NUMBER{$k}) { return $v =~ /\A[0-9]{1,7}\z/ ? undef : 'invalid_number'; }
+    if ($k eq 'domain') {
+        my ($name, @rest) = @p;
+        return 'invalid_hostname' unless defined $name && ($name eq '#' || $name =~ $HOSTNAME_RE);
+        return (grep { $_ ne 'local' && !ip_prefix($_) } @rest) ? 'invalid_ip' : undef;
+    }
+    if ($k eq 'server' || $k eq 'local' || $k eq 'address') {
+        my ($domains, $rest) = $v =~ m{\A/(.*)/([^/]*)\z} ? ($1, $2) : (undef, $v);
+        if (defined $domains) {
+            return 'invalid_hostname' if grep { $_ ne '' && $_ ne '#' && $_ !~ $NAME_RE } split m{/}, $domains, -1;
+            return undef if $rest eq '' || $rest eq '#';
+        }
+        elsif ($k eq 'address') { return 'invalid_value'; }
+        return (($k eq 'address' ? is_ip($rest, 1) : upstream($rest)) ? undef : 'invalid_ip');
+    }
+    if ($k eq 'rev-server') {
+        return 'invalid_ip' unless @p >= 1 && @p <= 2 && ip_prefix($p[0]) && (!defined $p[1] || upstream($p[1]));
+        return undef;
+    }
+    if ($k eq 'interface' || $k eq 'except-interface' || $k eq 'no-dhcp-interface') {
+        return (grep { $_ !~ $IFACE_RE } @p) ? 'invalid_interface' : undef;
+    }
+    if ($k eq 'listen-address') { return (grep { !is_ip($_, 1) } @p) ? 'invalid_ip' : undef; }
+    if ($k eq 'bogus-nxdomain' || $k eq 'ignore-address') { return (grep { !ip_prefix($_) } @p) ? 'invalid_ip' : undef; }
+    if ($k eq 'alias') {
+        return 'invalid_ip' if @p < 2 || @p > 3 || grep { !is_ip($_, 0) } split(/-/, $p[0]), @p[1 .. $#p];
+        return undef;
+    }
+    if ($k eq 'dhcp-range') {
+        my $address = 0;
+        for my $t (@p) {
+            next if $t =~ /\A(?:tag|set|net):[A-Za-z0-9_.!*#-]+\z/;
+            if ($t =~ /\Aconstructor:(.+)\z/) { return 'invalid_interface' unless $1 =~ $IFACE_RE; $address++; next; }
+            next if $t =~ /\A(?:static|proxy|slaac|off-link|ra-only|ra-names|ra-stateless|ra-advrouter)\z/;
+            if (is_ip($t, 1)) { $address++; next; }
+            return 'invalid_ip' if looks_like_ipv4($t);
+            return 'invalid_time' unless $t =~ $TIME_RE;
+        }
+        return $address ? undef : 'invalid_ip';
+    }
+    if ($k eq 'dhcp-option' || $k eq 'dhcp-option-force') {
+        shift @p while @p && $p[0] =~ /\A(?:tag|set|net|encap|vi-encap|vendor):/;
+        my $name = shift @p;
+        return 'invalid_value' unless defined $name && $name =~ /\A(?:option6?:[A-Za-z0-9-]+|[0-9]{1,3})\z/;
+        if ($name =~ /\A(?:(?:option:)?(?:3|6|42)|option:(?:router|dns-server|ntp-server))\z/) {
+            return (grep { !is_ip($_, 0) } @p) ? 'invalid_ip' : undef;
+        }
+        return undef;
+    }
+    if ($k eq 'dhcp-host') {
+        for my $t (@p) {
+            next if $t =~ /\A(?:set|tag|net|id):./;
+            next if $t =~ /\A(?:[0-9]+-)?(?:[0-9A-Fa-f]{1,2}|\*)(?::(?:[0-9A-Fa-f]{1,2}|\*)){5}\z/;
+            next if is_ip($t, 1) || $t =~ $TIME_RE;
+            return 'invalid_ip' if looks_like_ipv4($t);
+            return 'invalid_mac' if $t =~ /:/;
+            return 'invalid_hostname' unless $t =~ /\A[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?\z/;
+        }
+        return undef;
+    }
+    return undef;                                   # other allowed options: character set only
+}
+
+# --- Check of dnsmasq.conf ----------------------------------------------------
+# Returns (\@accepted_lines, \@rejected, \@errors).
+# rejected: the line is left out (not on the whitelist), the rest is applied.
+# errors:   an allowed option with a wrong value, nothing is applied.
+# A comment is # at the start of a line or after whitespace.
+sub check_conf {
     my ($text) = @_;
-    my (@ok, @rej);
+    my (@ok, @rej, @err);
     my $n = 0;
     for my $raw (split /\n/, (defined $text ? $text : "")) {
         $n++;
         my $line = $raw;
-        $line =~ s/\r$//;
-        $line =~ s/\t/ /g;
-        $line =~ s/^\s+//; $line =~ s/\s+$//;
-        next if $line eq '' || $line =~ /^#/;
-        $line =~ s/\s+#.*$//;                      # comment: # at start or after whitespace
-        my $show = length($raw) > 80 ? substr($raw, 0, 80) . "..." : $raw;
+        $line =~ s/\r\z//;
+        $line =~ tr/\t/ /;
+        $line =~ s/\A\s+//; $line =~ s/\s+\z//;
+        next if $line eq '' || $line =~ /\A#/;
+        $line =~ s/\s+#.*\z//s;
+        my $show = shorten($raw);
+        my $reject = sub { push @rej, { file => 'dnsmasq.conf', line => $n, text => $show, reason => $_[0], (defined $_[1] ? (option => shorten($_[1])) : ()) } };
         # dnsmasq reads its files with fgets() into 1025 bytes: the rest of a longer
         # line would be parsed as a new line and so bypass the whitelist.
-        if (length($line) > $MAX_LINE) {
-            push @rej, { line => $n, text => $show, reason => "line_too_long" };
-            next;
-        }
-        if ($line !~ $EXTRA_CHARS) {
-            push @rej, { line => $n, text => $show, reason => "forbidden_characters" };
-            next;
-        }
+        if (length($line) > $MAX_LINE) { $reject->("line_too_long"); next; }
+        if ($line !~ $CHARS) { $reject->("forbidden_characters"); next; }
         if ($line =~ /=/) {
             my ($k, $v) = split /=/, $line, 2;
-            $k =~ s/\s+$//; $v =~ s/^\s+//;
-            if ($v eq '' || !$ALLOWED_VALUED{$k}) {
-                push @rej, { line => $n, text => $show, reason => "option_not_allowed", option => $k };
-                next;
-            }
+            $k =~ s/\s+\z//; $v =~ s/\A\s+//;
+            if ($v eq '' || !$ALLOWED_VALUED{$k}) { $reject->("option_not_allowed", $k); next; }
+            my $reason = check_value($k, $v);
+            if ($reason) { push @err, { field => "dnsmasq.conf:$n", reason => $reason, value => $show }; next; }
             push @ok, "$k=$v";
         } else {
-            if (!$ALLOWED_FLAG{$line}) {
-                push @rej, { line => $n, text => $show, reason => "option_not_allowed", option => $line };
-                next;
-            }
+            if (!$ALLOWED_FLAG{$line}) { $reject->("option_not_allowed", $line); next; }
             push @ok, $line;
         }
     }
-    return (\@ok, \@rej);
+    return (\@ok, \@rej, \@err);
 }
 
-# --- Structured configuration -> validated dnsmasq lines ------------------------
-# Returns { lines => [...], hosts => [...], errors => [...], rejected => [...] }
-# errors: [{field=>"DHCP.range_start", reason=>"invalid_ip", value=>...}]
-sub build {
-    my ($c) = @_;
-    my (@l, @h, @err, $rej);
-    my $e = sub { push @err, { field => $_[0], reason => $_[1], (defined $_[2] ? (value => "$_[2]") : ()) } };
-    $c = {} unless ref $c eq 'HASH';
-    my $dns  = ref $c->{DNS}  eq 'HASH' ? $c->{DNS}  : {};
-    my $dhcp = ref $c->{DHCP} eq 'HASH' ? $c->{DHCP} : {};
-
-    # DNS flags
-    my %flag = (no_hosts => 'no-hosts', no_resolv => 'no-resolv', no_poll => 'no-poll',
-                bogus_priv => 'bogus-priv', domain_needed => 'domain-needed',
-                expand_hosts => 'expand-hosts', log_queries => 'log-queries', log_dhcp => 'log-dhcp');
-    for my $k (sort keys %flag) {
-        push @l, $flag{$k} if $dns->{$k} && $dns->{$k} ne 'false';
-    }
-    push @l, 'log-dhcp' if $dhcp->{log} && $dhcp->{log} ne 'false' && !grep { $_ eq 'log-dhcp' } @l;
-
-    my $domain = defined $dns->{domain} ? $dns->{domain} : '';
-    if ($domain ne '') {
-        if ($domain =~ $HOSTNAME_RE) {
-            push @l, "domain=$domain";
-            push @l, "local=/$domain/" if $dns->{local_domain} && $dns->{local_domain} ne 'false';
-        } else { $e->("DNS.domain", "invalid_hostname", $domain); }
-    }
-    my $upstream = ref $dns->{upstream} eq 'ARRAY' ? $dns->{upstream} : [];
-    my $i = 0;
-    for my $s (@$upstream) {
-        $i++;
-        next unless defined $s && $s ne '';
-        if (is_ip($s, 1)) { push @l, "server=$s"; } else { $e->("DNS.upstream[$i]", "invalid_ip", $s); }
-    }
-    my $ifs = ref $dns->{interfaces} eq 'ARRAY' ? $dns->{interfaces} : [];
-    for my $s (@$ifs) {
-        next unless defined $s && $s ne '';
-        if ($s =~ $IFACE_RE) { push @l, "interface=$s"; } else { $e->("DNS.interfaces", "invalid_interface", $s); }
-    }
-    if (defined $dns->{cache_size} && $dns->{cache_size} ne '') {
-        if ($dns->{cache_size} =~ /^[0-9]{1,5}$/) { push @l, "cache-size=$dns->{cache_size}"; }
-        else { $e->("DNS.cache_size", "invalid_number", $dns->{cache_size}); }
-    }
-
-    # DHCP
-    if ($dhcp->{enabled} && $dhcp->{enabled} ne 'false') {
-        my ($rs, $re, $lt) = map { defined $dhcp->{$_} ? $dhcp->{$_} : '' } qw(range_start range_end lease_time);
-        $lt = '12h' if $lt eq '';
-        $e->("DHCP.range_start", "invalid_ip", $rs) unless is_ip($rs, 0);
-        $e->("DHCP.range_end",   "invalid_ip", $re) unless is_ip($re, 0);
-        $e->("DHCP.lease_time",  "invalid_time", $lt) unless $lt =~ $TIME_RE;
-        push @l, "dhcp-range=$rs,$re,$lt" if is_ip($rs, 0) && is_ip($re, 0) && $lt =~ $TIME_RE;
-        push @l, "dhcp-authoritative" if $dhcp->{authoritative} && $dhcp->{authoritative} ne 'false';
-        if (defined $dhcp->{router} && $dhcp->{router} ne '') {
-            if (is_ip($dhcp->{router}, 0)) { push @l, "dhcp-option=option:router,$dhcp->{router}"; }
-            else { $e->("DHCP.router", "invalid_ip", $dhcp->{router}); }
-        }
-        for my $pair (['dns_servers', 'dns-server'], ['ntp_servers', 'ntp-server']) {
-            my $list = ref $dhcp->{$pair->[0]} eq 'ARRAY' ? $dhcp->{$pair->[0]} : [];
-            my @ips;
-            for my $ip (@$list) {
-                next unless defined $ip && $ip ne '';
-                if (is_ip($ip, 0)) { push @ips, $ip; } else { $e->("DHCP.$pair->[0]", "invalid_ip", $ip); }
-            }
-            push @l, "dhcp-option=option:$pair->[1]," . join(',', @ips) if @ips;
-        }
-        my $static = ref $dhcp->{static} eq 'ARRAY' ? $dhcp->{static} : [];
-        my $n = 0;
-        for my $s (@$static) {
-            $n++;
-            next unless ref $s eq 'HASH';
-            my ($mac, $ip, $name, $t) = map { defined $s->{$_} ? $s->{$_} : '' } qw(mac ip name lease_time);
-            if ($mac !~ $MAC_RE) { $e->("DHCP.static[$n].mac", "invalid_mac", $mac); next; }
-            my @f = ($mac);
-            if ($ip ne '')   { is_ip($ip, 0) ? push(@f, $ip)   : $e->("DHCP.static[$n].ip", "invalid_ip", $ip); }
-            if ($name ne '') { $name =~ $LABEL_RE ? push(@f, $name) : $e->("DHCP.static[$n].name", "invalid_hostname", $name); }
-            if ($t ne '')    { $t =~ $TIME_RE ? push(@f, $t) : $e->("DHCP.static[$n].lease_time", "invalid_time", $t); }
-            push @l, "dhcp-host=" . join(',', @f);
-        }
-    }
-
-    # Static DNS entries (hosts)
-    my $hosts = ref $c->{HOSTS} eq 'ARRAY' ? $c->{HOSTS} : [];
+# --- Check of the hosts file -----------------------------------------------------
+# Returns (\@lines, \@errors). Lines: "address name [name...]".
+sub check_hosts {
+    my ($text) = @_;
+    my (@ok, @err);
     my $n = 0;
-    for my $row (@$hosts) {
+    for my $raw (split /\n/, (defined $text ? $text : "")) {
         $n++;
-        next unless ref $row eq 'HASH';
-        my $ip = defined $row->{ip} ? $row->{ip} : '';
-        my $names = defined $row->{names} ? $row->{names} : '';
-        next if $ip eq '' && $names eq '';
-        if (!is_ip($ip, 1)) { $e->("HOSTS[$n].ip", "invalid_ip", $ip); next; }
-        my @names = grep { $_ ne '' } split /[\s,]+/, $names;
-        if (!@names) { $e->("HOSTS[$n].names", "invalid_hostname", $names); next; }
-        my @bad = grep { $_ !~ $HOSTNAME_RE } @names;
-        if (@bad) { $e->("HOSTS[$n].names", "invalid_hostname", $bad[0]); next; }
-        push @h, join(' ', $ip, @names);
+        my $line = $raw;
+        $line =~ s/(?:\A|\s)#.*\z//s;
+        my ($ip, @names) = split ' ', $line;
+        next unless defined $ip;
+        my $reason = !is_ip($ip, 1) ? 'invalid_ip'
+                   : !@names || (grep { $_ !~ $HOSTNAME_RE } @names) ? 'invalid_hostname'
+                   : length("@names") + length($ip) >= $MAX_LINE ? 'line_too_long' : undef;
+        if ($reason) { push @err, { field => "hosts:$n", reason => $reason, value => shorten($raw) }; next; }
+        push @ok, join(' ', $ip, @names);
     }
+    return (\@ok, \@err);
+}
 
-    for my $line (@l, @h) {
-        $e->("config", "line_too_long", substr($line, 0, 80) . "...") if length($line) > $MAX_LINE;
-    }
+# Start of a line for a report (decoded, so that the JSON stays readable).
+sub shorten {
+    my ($s) = @_;
+    $s =~ s/\r\z//;
+    utf8::decode($s);
+    return length($s) > 80 ? substr($s, 0, 80) . "..." : $s;
+}
 
-    # Free text (advanced): whitelist, rejected lines are reported but not fatal
-    my ($extra, $rejected) = filter_extra($c->{EXTRA});
-    push @l, @$extra;
-
-    return { lines => \@l, hosts => \@h, errors => \@err, rejected => $rejected };
+# Returns { lines => [...], hosts => [...], errors => [...], rejected => [...] }
+sub build {
+    my ($conf, $hosts) = @_;
+    my ($lines, $rejected, $errors) = check_conf($conf);
+    my ($h, $herr) = check_hosts($hosts);
+    return { lines => $lines, hosts => $h, errors => [ @$errors, @$herr ], rejected => $rejected };
 }
 
 sub render_conf {
@@ -249,21 +248,40 @@ sub render_conf {
 }
 
 # --- System helpers (root) -------------------------------------------------------
-# Reads a file as the unprivileged plugin user (never as root: no symlink tricks).
+# Reads a file as the unprivileged plugin user (never as root). Symbolic links and
+# special files are refused. Returns (content, undef) or (undef, reason).
+my $READER = q{
+    use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK);
+    my ($file, $max) = @ARGV;
+    sysopen(my $fh, $file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or exit(-l $file ? 3 : 2);
+    exit 3 unless -f $fh;
+    exit 4 if -s _ > $max;
+    binmode $fh; binmode STDOUT;
+    my $n = read($fh, my $data, $max + 1);
+    exit 2 unless defined $n;
+    exit 4 if $n > $max;
+    print $data;
+    close STDOUT or exit 2;
+};
+sub read_command { return ('/sbin/runuser', '-u', $LBUSER, '--', '/usr/bin/perl', '-e', $READER, '--', @_); }
 sub read_as_lbuser {
     my ($file) = @_;
     my $pid = open(my $fh, '-|');
-    return undef unless defined $pid;
+    return (undef, "config_unreadable") unless defined $pid;
     if ($pid == 0) {
         open(STDERR, '>', '/dev/null');
-        exec('/sbin/runuser', '-u', $LBUSER, '--', '/bin/cat', '--', $file) or exit 127;
+        my @cmd = read_command($file, $MAX_FILE);
+        exec { $cmd[0] } @cmd or exit 127;
     }
+    binmode $fh;
     local $/;
     my $data = <$fh>;
     close $fh;
-    return undef if $? != 0;
-    return undef if defined $data && length($data) > 262144;
-    return $data;
+    my $rc = $? >> 8;
+    if ($? != 0) {
+        return (undef, $rc == 3 ? "config_symlink" : $rc == 4 ? "config_too_large" : "config_unreadable");
+    }
+    return (defined $data ? $data : '', undef);
 }
 
 sub write_atomic {
@@ -350,29 +368,33 @@ sub legacy_cleanup {
     return 1;
 }
 
+# Only the plugin switch is read from settings.ini.
 sub plugin_enabled {
-    my ($cfgfile) = @_;
-    my $j = read_as_lbuser($cfgfile) or return 0;
-    my $c = eval { JSON::PP->new->decode($j) } or return 0;
-    return (ref $c eq 'HASH' && ref $c->{MAIN} eq 'HASH' && $c->{MAIN}{enabled} && $c->{MAIN}{enabled} ne 'false') ? 1 : 0;
+    my ($cfgdir) = @_;
+    my ($s) = read_as_lbuser("$cfgdir/settings.ini");
+    return defined $s && $s =~ /^[ \t]*ENABLED[ \t]*=[ \t]*1[ \t\r]*$/m ? 1 : 0;
 }
 
+# Returns (\%files, undef) or (undef, error). A missing hosts file is an empty one.
 sub load_config {
-    my ($cfgfile) = @_;
-    my $j = read_as_lbuser($cfgfile);
-    return (undef, "config_unreadable") unless defined $j;
-    my $c = eval { JSON::PP->new->decode($j) };
-    return (undef, "config_invalid_json") unless ref $c eq 'HASH';
-    return ($c, undef);
+    my ($cfgdir) = @_;
+    my %f = (hosts => '');
+    for my $name ('dnsmasq.conf', 'hosts') {
+        next if $name eq 'hosts' && !-e "$cfgdir/$name" && !-l "$cfgdir/$name";
+        my ($data, $reason) = read_as_lbuser("$cfgdir/$name");
+        return (undef, { field => $name, reason => $reason }) if $reason;
+        $f{$name} = $data;
+    }
+    return (\%f, undef);
 }
 
 # --- Commands -----------------------------------------------------------------------
 sub cmd_apply {
-    my ($cfgfile, $dry) = @_;
+    my ($cfgdir, $dry) = @_;
     my %r = (ok => 0, errors => [], rejected => [], messages => []);
-    my ($c, $err) = load_config($cfgfile);
-    if (!$c) { push @{$r{errors}}, { field => "config", reason => $err }; return \%r; }
-    my $b = build($c);
+    my ($c, $err) = load_config($cfgdir);
+    if (!$c) { push @{$r{errors}}, $err; return \%r; }
+    my $b = build($c->{'dnsmasq.conf'}, $c->{hosts});
     $r{errors}   = $b->{errors};
     $r{rejected} = $b->{rejected};
     return \%r if @{ $b->{errors} };
@@ -477,12 +499,12 @@ sub main {
     use Cwd ();
     my $self = Cwd::abs_path($0);
     (my $lbhome = $self) =~ s{/sbin/plugins/[^/]+/[^/]+$}{};
-    my $cfgfile = "$lbhome/config/plugins/$PLUGIN/pluginconfig.json";
+    my $cfgdir = "$lbhome/config/plugins/$PLUGIN";
 
     my $r;
-    if    ($cmd eq 'check')  { $r = cmd_apply($cfgfile, 1); }
-    elsif ($cmd eq 'apply')  { $r = cmd_apply($cfgfile, 0); }
-    elsif ($cmd eq 'boot')   { $r = plugin_enabled($cfgfile) ? cmd_apply($cfgfile, 0) : cmd_deactivate(); }
+    if    ($cmd eq 'check')  { $r = cmd_apply($cfgdir, 1); }
+    elsif ($cmd eq 'apply')  { $r = cmd_apply($cfgdir, 0); }
+    elsif ($cmd eq 'boot')   { $r = plugin_enabled($cfgdir) ? cmd_apply($cfgdir, 0) : cmd_deactivate(); }
     elsif ($cmd eq 'deactivate') { $r = cmd_deactivate(); }
     elsif ($cmd eq 'restart') { $r = cmd_restart(); }
     elsif ($cmd eq 'stop')   { $r = cmd_stop(); }
@@ -491,7 +513,7 @@ sub main {
 
     $r->{time} = time();
     $r->{command} = $cmd;
-    my $json = JSON::PP->new->canonical->encode($r);
+    my $json = JSON::PP->new->canonical->ascii->encode($r);
     if ($cmd =~ /\A(?:apply|deactivate|boot)\z/ && -d $P{statedir}) { write_atomic($P{status}, "$json\n", 0644); }
     print "$json\n";
     exit($r->{ok} ? 0 : 1);
